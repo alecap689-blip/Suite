@@ -44,23 +44,31 @@
   const allApps = () => tx('readonly', (s) => s.getAll());
 
   /* allegati delle app (suite.blobs): nell'iframe sandbox IndexedDB non è disponibile, quindi li custodisce la shell, in un database a parte
-     con chiave "<id app>/<chiave>". Restano su questo dispositivo: non passano dalla sync. */
+     con chiave "<id app>/<chiave>". Dal 01/12/2026 sera passano dalla sync: un record `blobs/<app>/<chiave>.json` per allegato
+     ({mod, size, type, b64}). Lo store 'm' tiene {mod, size} di ogni allegato (mod = ultima modifica): è il «segnaposto» che il motore confronta
+     senza leggere i contenuti. Allegati senza segnaposto (creati prima): mod 1. */
   let blobDbp;
   function blobDb() {
     if (!blobDbp) blobDbp = new Promise((res, rej) => {
-      const r = indexedDB.open('suite-blobs', 1);
-      r.onupgradeneeded = () => r.result.createObjectStore('b');
+      const r = indexedDB.open('suite-blobs', 2);
+      r.onupgradeneeded = () => { const d = r.result; if (!d.objectStoreNames.contains('b')) d.createObjectStore('b'); if (!d.objectStoreNames.contains('m')) d.createObjectStore('m'); };
       r.onsuccess = () => res(r.result); r.onerror = () => { blobDbp = null; rej(r.error); };
     });
     return blobDbp;
   }
+  /* fn(storeBlob, storeMeta) → richiesta; scrive/legge sempre i due store nella stessa transazione */
   async function blobTx(mode, fn) {
     const d = await blobDb();
     return new Promise((res, rej) => {
-      const t = d.transaction('b', mode); const rq = fn(t.objectStore('b'));
+      const t = d.transaction(['b', 'm'], mode); const rq = fn(t.objectStore('b'), t.objectStore('m'));
       t.oncomplete = () => res(rq && rq.result); t.onerror = () => rej(t.error); t.onabort = () => rej(t.error || new Error('spazio'));
     });
   }
+  const blobPut = (key, blob, mod) => blobTx('readwrite', (sb, sm) => { sm.put({ mod: mod || Date.now(), size: blob.size }, key); return sb.put(blob, key); });
+  const blobDel = (key) => blobTx('readwrite', (sb, sm) => { sm.delete(key); return sb.delete(key); });
+  const blobDelApp = (id) => blobTx('readwrite', (sb, sm) => { const r = IDBKeyRange.bound(`${id}/`, `${id}/\uffff`); sm.delete(r); return sb.delete(r); });
+  const blobToB64 = (bl) => new Promise((res, rej) => { const f = new FileReader(); f.onload = () => res(String(f.result).split(',')[1] || ''); f.onerror = () => rej(f.error); f.readAsDataURL(bl); });
+  const b64ToBlob = (b64, type) => { const bin = atob(b64), u = new Uint8Array(bin.length); for (let i = 0; i < bin.length; i++) u[i] = bin.charCodeAt(i); return new Blob([u], { type: type || 'application/octet-stream' }); };
 
   /* ---------------- stato ---------------- */
   const state = { layout: null, apps: new Map(), view: { type: 'section', id: null }, editing: false };
@@ -344,7 +352,7 @@
         await delApp(id); await refreshApps();
         if (wipe) {
           lsKeys().filter((k) => k.startsWith(`suite.data.${id}.`) || k.startsWith(`suite.ls.${id}.`)).forEach(lsDel);
-          try { await blobTx('readwrite', (s) => s.delete(IDBKeyRange.bound(`${id}/`, `${id}/￿`))); } catch (e) { /* noop */ }
+          try { await blobDelApp(id); } catch (e) { /* noop */ }
         }
         commit((l) => Layout.removeApp(l, id)); toast('App disinstallata');
       } });
@@ -669,9 +677,9 @@ document.documentElement.setAttribute('data-theme',cur);document.documentElement
         case 'storage.remove': lsDel(`suite.data.${id}.${a}`); return reply({ result: true });
         case 'ls.set': lsSet(`suite.ls.${id}.${a}`, String(b)); return reply({ result: true });
         case 'ls.remove': lsDel(`suite.ls.${id}.${a}`); return reply({ result: true });
-        case 'blobs.put': if (!(b instanceof Blob)) return reply({ error: 'not-a-blob' }); await blobTx('readwrite', (s) => s.put(b, `${id}/${a}`)); return reply({ result: true });
-        case 'blobs.get': return reply({ result: (await blobTx('readonly', (s) => s.get(`${id}/${a}`))) || null });
-        case 'blobs.remove': await blobTx('readwrite', (s) => s.delete(`${id}/${a}`)); return reply({ result: true });
+        case 'blobs.put': if (!(b instanceof Blob)) return reply({ error: 'not-a-blob' }); await blobPut(`${id}/${a}`, b); poke(`suite.blob.${id}.${a}`); return reply({ result: true });
+        case 'blobs.get': return reply({ result: (await blobTx('readonly', (sb) => sb.get(`${id}/${a}`))) || null });
+        case 'blobs.remove': await blobDel(`${id}/${a}`); poke(`suite.blob.${id}.${a}`); return reply({ result: true });
         case 'shared.get': { const v = lsGet(`suite.shared.${a}`); return reply({ result: v == null ? null : JSON.parse(v) }); }
         case 'shared.set': lsSet(`suite.shared.${a}`, JSON.stringify(b)); return reply({ result: true });
         case 'nav.home': if (multi()) showSuite(); else closeApp(id); return;
@@ -942,13 +950,29 @@ document.documentElement.setAttribute('data-theme',cur);document.documentElement
       lsKeys().forEach((k) => { const p = SuiteSync.keyToPath(k); if (p) m.set(p, lsGet(k)); });
       SuiteSync.layoutToRecords(state.layout).forEach((v, p) => m.set(p, v));
       (await allApps()).forEach((r) => m.set(SuiteSync.appPath(r.id), r));
+      try { // allegati: solo il segnaposto {mod, size}
+        const d = await blobDb();
+        const [keys, metas] = await new Promise((res, rej) => { const t = d.transaction(['b', 'm'], 'readonly'); const a = t.objectStore('b').getAllKeys(), b = t.objectStore('m').getAll(), bk = t.objectStore('m').getAllKeys(); t.oncomplete = () => res([a.result, b.result.map((v, i) => [bk.result[i], v])]); t.onerror = () => rej(t.error); });
+        const meta = new Map(metas);
+        for (const k of keys) {
+          const i = String(k).indexOf('/'); if (i < 1) continue;
+          const mt = meta.get(k) || { mod: 1, size: 0 };
+          m.set(`blobs/${String(k).slice(0, i)}/${SuiteSync.enc(String(k).slice(i + 1))}.json`, SuiteSync.blobStub(mt));
+        }
+      } catch (e) { /* senza IndexedDB niente allegati in sync */ }
       return m;
+    },
+    async readBlob(key) { // contenuto completo, solo quando serve inviarlo
+      const bl = await blobTx('readonly', (sb) => sb.get(key)); if (!bl) return null;
+      const mt = (await blobTx('readonly', (sb, sm) => sm.get(key))) || { mod: 1 };
+      return { mod: mt.mod, size: bl.size, type: bl.type || '', b64: await blobToB64(bl) };
     },
     async apply(path, value, deleted) {
       const appId = SuiteSync.appIdOf(path);
       sync.suppress = true;
       try {
         if (SuiteSync.isLayoutPath(path)) sync.pending.set(path, { value, deleted });
+        else if (SuiteSync.isBlobPath(path)) { const key = SuiteSync.blobId(path); if (key) { if (deleted || !value) await blobDel(key); else await blobPut(key, b64ToBlob(value.b64, value.type), value.mod); } }
         else if (appId) { if (deleted) await delApp(appId); else await putApp(value); }
         else {
           const k = SuiteSync.pathToKey(path); if (!k) return;
@@ -965,7 +989,7 @@ document.documentElement.setAttribute('data-theme',cur);document.documentElement
         state.layout = norm(state.layout);
         try { localStorage.setItem('suite.layout', JSON.stringify(state.layout)); } catch (e) { /* noop */ }
         applyTheme();
-        if ([...openApps.keys()].some((rid) => changed.some((p) => p.startsWith(`data/${rid}/`) || p.startsWith(`apps/${rid}`)))) toast('Dati aggiornati da un altro dispositivo: riapri l\'app');
+        if ([...openApps.keys()].some((rid) => changed.some((p) => p.startsWith(`data/${rid}/`) || p.startsWith(`blobs/${rid}/`) || p.startsWith(`apps/${rid}`)))) toast('Dati aggiornati da un altro dispositivo: riapri l\'app');
         if ($('#runner').hidden) render();
       } finally { sync.suppress = false; }
     },

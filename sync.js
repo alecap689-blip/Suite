@@ -31,6 +31,7 @@
     if ((m = /^suite\.data\.([^.]+)\.(.+)$/.exec(k))) return `data/${m[1]}/${enc(m[2])}.json`;
     if ((m = /^suite\.ls\.([^.]+)\.(.+)$/.exec(k))) return `data/${m[1]}/_ls/${enc(m[2])}.json`;
     if ((m = /^suite\.shared\.(.+)$/.exec(k))) return `shared/${enc(m[1])}.json`;
+    if ((m = /^suite\.blob\.([^.]+)\.(.+)$/.exec(k))) return `blobs/${m[1]}/${enc(m[2])}.json`; // allegati (suite.blobs): chiave solo logica, i dati stanno in IndexedDB
     return null;
   }
   function pathToKey(p) {
@@ -38,9 +39,16 @@
     if ((m = /^data\/([^/]+)\/_ls\/(.+)\.json$/.exec(p))) return `suite.ls.${m[1]}.${dec(m[2])}`;
     if ((m = /^data\/([^/]+)\/([^/]+)\.json$/.exec(p))) return `suite.data.${m[1]}.${dec(m[2])}`;
     if ((m = /^shared\/([^/]+)\.json$/.exec(p))) return `suite.shared.${dec(m[1])}`;
+    if ((m = /^blobs\/([^/]+)\/([^/]+)\.json$/.exec(p))) return `suite.blob.${m[1]}.${dec(m[2])}`;
     return null;
   }
-  const isSyncable = (p) => /\.json$/.test(p) && /^(data|shared|layout|apps)\//.test(p) && !/(^|\/)\./.test(p);
+  const isSyncable = (p) => /\.json$/.test(p) && /^(data|shared|layout|apps|blobs)\//.test(p) && !/(^|\/)\./.test(p);
+  /* Allegati: un record per allegato, `blobs/<app>/<chiave>.json`, valore {mod, size, type, b64}. In locale il motore vede solo il
+     «segnaposto» {mod, size} (leggero da confrontare); il contenuto si legge (adapter.readBlob) solo quando serve inviarlo. */
+  const isBlobPath = (p) => p.startsWith('blobs/');
+  const blobStub = (v) => (v ? { mod: v.mod, size: v.size } : v);
+  const valHash = (p, v) => hash(v && isBlobPath(p) ? blobStub(v) : v);
+  const blobId = (p) => { const m = /^blobs\/([^/]+)\/([^/]+)\.json$/.exec(p); return m ? `${m[1]}/${dec(m[2])}` : null; };
   const appPath = (id) => `apps/${enc(id)}.json`;
   const appIdOf = (p) => { const m = /^apps\/([^/]+)\.json$/.exec(p); return m ? dec(m[1]) : null; };
 
@@ -91,6 +99,7 @@
     const stamp = () => new Date(now()).toISOString().replace(/[:.]/g, '-');
 
     async function conflictCopy(path, env, why) {
+      if (isBlobPath(path) && env && env.value) env = Object.assign({}, env, { value: blobStub(env.value) }); // i contenuti degli allegati non si copiano in .conflicts
       const file = `.conflicts/${stamp()}__${enc(path)}`;
       await driver.write(file, JSON.stringify(Object.assign({ conflict: why, device: deviceId }, env)));
       st.conflicts.unshift({ path, at: now(), why, file });
@@ -139,9 +148,13 @@
         if (env.deleted && env.updatedAt < now() - TOMBSTONE_DAYS * DAY && (!m || m.deleted)) { await driver.remove(f.path); delete st.files[f.path]; continue; }
         const rk = keyOf(env);
         if (m && m.seen === rk) { m.mtime = f.mtime; continue; }
-        const takeRemote = () => { st.files[f.path] = { rev: env.rev, updatedAt: env.updatedAt, updatedBy: env.updatedBy, deleted: !!env.deleted, hash: hash(env.deleted ? null : env.value), dirty: false, seen: rk, mtime: f.mtime }; changes.push({ path: f.path, value: env.value, deleted: !!env.deleted }); };
-        if (!m || !m.dirty) { takeRemote(); continue; }
-        if (hash(env.deleted ? null : env.value) === m.hash && !!env.deleted === !!m.deleted) { // stesso contenuto: nessun conflitto reale
+        const takeRemote = async () => {
+          st.files[f.path] = { rev: env.rev, updatedAt: env.updatedAt, updatedBy: env.updatedBy, deleted: !!env.deleted, hash: valHash(f.path, env.deleted ? null : env.value), dirty: false, seen: rk, mtime: f.mtime };
+          if (isBlobPath(f.path)) { await adapter.apply(f.path, env.value, !!env.deleted); changes.push({ path: f.path, applied: true }); } // gli allegati si salvano subito: non si tengono in memoria
+          else changes.push({ path: f.path, value: env.value, deleted: !!env.deleted });
+        };
+        if (!m || !m.dirty) { await takeRemote(); continue; }
+        if (valHash(f.path, env.deleted ? null : env.value) === m.hash && !!env.deleted === !!m.deleted) { // stesso contenuto: nessun conflitto reale
           Object.assign(m, { rev: Math.max(m.rev, env.rev), updatedAt: env.updatedAt, updatedBy: env.updatedBy, dirty: false, seen: rk, mtime: f.mtime }); continue;
         }
         let remoteWins = env.updatedAt > m.updatedAt || (env.updatedAt === m.updatedAt && String(env.updatedBy) > String(m.updatedBy));
@@ -151,7 +164,7 @@
         }
         if (remoteWins) {
           if (m.updatedAt !== 0) await conflictCopy(f.path, { id: f.path, rev: m.rev, updatedAt: m.updatedAt, updatedBy: m.updatedBy, deleted: !!m.deleted, value: m.deleted ? null : lastLocal.get(f.path) }, 'locale-sostituita'); // updatedAt 0 = dato locale appena adottato al primo collegamento: nessun conflitto vero
-          takeRemote();
+          await takeRemote();
         } else {
           await conflictCopy(f.path, env, 'remota-sostituita');
           Object.assign(m, { rev: Math.max(m.rev, env.rev) + 1, seen: rk, mtime: f.mtime, dirty: true });
@@ -174,7 +187,12 @@
           const lv = versionOf(lastLocal.get(path)), rv = cur && !cur.deleted ? versionOf(cur.value) : null;
           if (lv && rv && cmpVersion(rv, lv) > 0) { m.dirty = false; m.restore = true; m.seen = null; m.mtime = undefined; continue; }
         }
-        const env = { id: path, rev: m.rev, updatedAt: m.updatedAt, updatedBy: m.updatedBy, deleted: !!m.deleted, value: m.deleted ? null : lastLocal.get(path) };
+        let value = m.deleted ? null : lastLocal.get(path);
+        if (value && isBlobPath(path)) { // allegato: si legge il contenuto adesso
+          value = await adapter.readBlob(blobId(path));
+          if (!value) continue; // sparito nel frattempo: al prossimo giro risulta cancellato
+        }
+        const env = { id: path, rev: m.rev, updatedAt: m.updatedAt, updatedBy: m.updatedBy, deleted: !!m.deleted, value };
         await driver.write(path, JSON.stringify(env));
         m.dirty = false; m.seen = keyOf(env); m.mtime = undefined;
       }
@@ -194,12 +212,12 @@
         }
         await scan(adopt);
         const changes = await pull();
-        for (const c of changes) await adapter.apply(c.path, c.value, c.deleted);
+        for (const c of changes) if (!c.applied) await adapter.apply(c.path, c.value, c.deleted);
         if (changes.length) await adapter.done(changes.map((c) => c.path));
         await push();
         if (Object.keys(st.files).some((p) => st.files[p].restore && !st.files[p].dirty && !st.files[p].seen)) { // il push ha rifiutato qualcosa (app più vecchia del cloud): riprende subito quella del cloud
           const more = await pull();
-          for (const c of more) await adapter.apply(c.path, c.value, c.deleted);
+          for (const c of more) if (!c.applied) await adapter.apply(c.path, c.value, c.deleted);
           if (more.length) { await adapter.done(more.map((c) => c.path)); changes.push(...more); }
         }
         if (!st.connectedAt) st.connectedAt = now();
@@ -227,7 +245,7 @@
     return { postMessage: (msg) => new Promise((res, rej) => { const id = ++n; pend.set(id, { res, rej }); wv.postMessage(Object.assign({ id }, msg)); }) };
   }
 
-  const api = { webviewBridge, createSync, keyToPath, pathToKey, isSyncable, appPath, appIdOf, layoutToRecords, applyToLayout, isLayoutPath, hash, enc, dec };
+  const api = { webviewBridge, createSync, keyToPath, pathToKey, isSyncable, appPath, appIdOf, layoutToRecords, applyToLayout, isLayoutPath, hash, enc, dec, isBlobPath, blobStub, blobId };
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
   else root.SuiteSync = api;
 })(typeof self !== 'undefined' ? self : this);
