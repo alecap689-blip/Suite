@@ -43,6 +43,25 @@
   const getApp = (id) => tx('readonly', (s) => s.get(id));
   const allApps = () => tx('readonly', (s) => s.getAll());
 
+  /* allegati delle app (suite.blobs): nell'iframe sandbox IndexedDB non è disponibile, quindi li custodisce la shell, in un database a parte
+     con chiave "<id app>/<chiave>". Restano su questo dispositivo: non passano dalla sync. */
+  let blobDbp;
+  function blobDb() {
+    if (!blobDbp) blobDbp = new Promise((res, rej) => {
+      const r = indexedDB.open('suite-blobs', 1);
+      r.onupgradeneeded = () => r.result.createObjectStore('b');
+      r.onsuccess = () => res(r.result); r.onerror = () => { blobDbp = null; rej(r.error); };
+    });
+    return blobDbp;
+  }
+  async function blobTx(mode, fn) {
+    const d = await blobDb();
+    return new Promise((res, rej) => {
+      const t = d.transaction('b', mode); const rq = fn(t.objectStore('b'));
+      t.oncomplete = () => res(rq && rq.result); t.onerror = () => rej(t.error); t.onabort = () => rej(t.error || new Error('spazio'));
+    });
+  }
+
   /* ---------------- stato ---------------- */
   const state = { layout: null, apps: new Map(), view: { type: 'section', id: null }, editing: false };
 
@@ -323,7 +342,10 @@
         const wipe = fd.get('data');
         if (openApps.has(id)) closeApp(id);
         await delApp(id); await refreshApps();
-        if (wipe) lsKeys().filter((k) => k.startsWith(`suite.data.${id}.`) || k.startsWith(`suite.ls.${id}.`)).forEach(lsDel);
+        if (wipe) {
+          lsKeys().filter((k) => k.startsWith(`suite.data.${id}.`) || k.startsWith(`suite.ls.${id}.`)).forEach(lsDel);
+          try { await blobTx('readwrite', (s) => s.delete(IDBKeyRange.bound(`${id}/`, `${id}/￿`))); } catch (e) { /* noop */ }
+        }
         commit((l) => Layout.removeApp(l, id)); toast('App disinstallata');
       } });
   }
@@ -530,6 +552,7 @@ window.suite={version:'1.0',
  storage:{get:function(k){return call('storage.get',[k]);},set:function(k,v){return call('storage.set',[k,v]);},remove:function(k){return call('storage.remove',[k]);}},
  files:{save:function(name,data,type){return call('files.save',[name,data,type]);},open:function(accept){return call('files.open',[accept]);},
   link:function(accept){return call('files.link',[accept]);},linked:function(){return call('files.linked');},saveLinked:function(data,type){return call('files.saveLinked',[data,type]);},unlink:function(){return call('files.unlink');}},
+ blobs:{put:function(k,b){return call('blobs.put',[k,b]);},get:function(k){return call('blobs.get',[k]);},remove:function(k){return call('blobs.remove',[k]);}},
  shared:{get:function(ns){return call('shared.get',[ns]);},set:function(ns,v){return call('shared.set',[ns,v]);}},
  nav:{home:function(){return call('nav.home');}},
  print:function(){printReq();},
@@ -627,7 +650,7 @@ document.documentElement.setAttribute('data-theme',cur);document.documentElement
     });
   }
 
-  const NEED = { 'storage.get': 'storage', 'storage.set': 'storage', 'storage.remove': 'storage', 'ls.set': 'storage', 'ls.remove': 'storage', 'files.save': 'files', 'files.open': 'files', 'files.link': 'files', 'files.linked': 'files', 'files.saveLinked': 'files', 'files.unlink': 'files', 'shared.get': 'shared', 'shared.set': 'shared', 'notify': 'notifications' };
+  const NEED = { 'storage.get': 'storage', 'storage.set': 'storage', 'storage.remove': 'storage', 'ls.set': 'storage', 'ls.remove': 'storage', 'files.save': 'files', 'files.open': 'files', 'files.link': 'files', 'files.linked': 'files', 'files.saveLinked': 'files', 'files.unlink': 'files', 'shared.get': 'shared', 'shared.set': 'shared', 'notify': 'notifications', 'blobs.put': 'storage', 'blobs.get': 'storage', 'blobs.remove': 'storage' };
   window.addEventListener('message', async (e) => {
     const d = e.data;
     const ent = d && d.suite ? entryOf(e.source) : null; // l'app che ha chiamato (ognuna ha il suo iframe)
@@ -646,6 +669,9 @@ document.documentElement.setAttribute('data-theme',cur);document.documentElement
         case 'storage.remove': lsDel(`suite.data.${id}.${a}`); return reply({ result: true });
         case 'ls.set': lsSet(`suite.ls.${id}.${a}`, String(b)); return reply({ result: true });
         case 'ls.remove': lsDel(`suite.ls.${id}.${a}`); return reply({ result: true });
+        case 'blobs.put': if (!(b instanceof Blob)) return reply({ error: 'not-a-blob' }); await blobTx('readwrite', (s) => s.put(b, `${id}/${a}`)); return reply({ result: true });
+        case 'blobs.get': return reply({ result: (await blobTx('readonly', (s) => s.get(`${id}/${a}`))) || null });
+        case 'blobs.remove': await blobTx('readwrite', (s) => s.delete(`${id}/${a}`)); return reply({ result: true });
         case 'shared.get': { const v = lsGet(`suite.shared.${a}`); return reply({ result: v == null ? null : JSON.parse(v) }); }
         case 'shared.set': lsSet(`suite.shared.${a}`, JSON.stringify(b)); return reply({ result: true });
         case 'nav.home': if (multi()) showSuite(); else closeApp(id); return;
